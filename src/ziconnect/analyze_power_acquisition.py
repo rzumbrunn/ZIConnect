@@ -7,16 +7,27 @@ from pynufft import NUFFT
 import allantools as at
 
 
+
 def main():
     runs = [
-        {
-            "run_dir": "data/power_remote/dev3917_20261123_111737",
-            "title": "Noise baseline",
-            "downsample_factor": 100,
-        },
+        # {
+        #     "run_dir": "data/power_remote/dev3917_20261123_111737",
+        #     "title": "Noise baseline",
+        #     "downsample_factor": 100,
+        # },
         {
             "run_dir": "data/power_remote/dev3917_20261123_174831",
             "title": "Polarisation noise",
+            "downsample_factor": 100,
+        },
+        {
+            "run_dir": "data/power_remote/dev3917_20261124_164727",
+            "title": "Zero measurement (no power)",
+            "downsample_factor": 100,
+        },
+        {
+            "run_dir": "data/power_remote/dev3917_20261125_171536",
+            "title": "Noise baseline (normalized)",
             "downsample_factor": 100,
         }
     ]
@@ -47,8 +58,8 @@ def main():
 
         print(f"Loaded waveform data from {run_dir}/downsampled_100.npz", f"Waveform length: {len(wave)}")
 
-        ds_factor = 10
-        plot_ds_factor = 10
+        ds_factor = 1
+        plot_ds_factor = 100
 
         wave_ds = wave[::ds_factor] #/ np.average(wave[::ds_factor])  # Downsampled waveform, normalized
         t_ds = times[::ds_factor] - times[0]  # Downsampled time array, starting from 0
@@ -57,8 +68,8 @@ def main():
 
         fig.add_trace(go.Scatter(x=t_ds[::plot_ds_factor], y=wave_ds[::plot_ds_factor], opacity=0.7, mode="lines", name=f"Waveform {title}"), row=1, col=currcol); currcol += 1
         # add start and end host time in datetime format (rotated 90 degrees) as annotation
-        fig.add_annotation(x=t_ds[0] + (t_ds[-1] - t_ds[0]) * 0.1* i, y=1.1, xref="x", yref="y", text=fr"Start run {title}: {time.ctime(start_time)}", showarrow=True, arrowhead=1, ax=0, ay=-40, row=1, col=currcol-1, textangle=-90)
-        fig.add_annotation(x=t_ds[-1] + (t_ds[-1] - t_ds[0]) * 0.1* i, y=1.1, xref="x", yref="y", text=fr"End run {title}: {time.ctime(start_time+ t_ds[-1])}", showarrow=True, arrowhead=1, ax=0, ay=-40, row=1, col=currcol-1, textangle=-90)
+        fig.add_annotation(x=t_ds[0] + (t_ds[-1] - t_ds[0]) * 0.1* i, y=0, xref="x", yref="y", text=fr"Start run {title}: {time.ctime(start_time)}", showarrow=True, arrowhead=1, ax=0, ay=-40, row=1, col=currcol-1, textangle=-90)
+        fig.add_annotation(x=t_ds[-1] + (t_ds[-1] - t_ds[0]) * 0.1* i, y=0, xref="x", yref="y", text=fr"End run {title}: {time.ctime(start_time+ t_ds[-1])}", showarrow=True, arrowhead=1, ax=0, ay=-40, row=1, col=currcol-1, textangle=-90)
 
         # #standard fft
         resampled_wave = np.interp(np.linspace(t_ds[0], t_ds[-1], len(t_ds)), t_ds, wave_ds)
