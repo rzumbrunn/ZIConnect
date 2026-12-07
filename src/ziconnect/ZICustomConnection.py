@@ -2,9 +2,12 @@ import time
 from pathlib import Path
 
 import matplotlib.pyplot as plt
+import matplotlib
 import numpy as np
 import zhinst.toolkit as tk
 
+# use qt6 backend for matplotlib
+matplotlib.use("QtAgg")
 
 class LabOneConnectionError(ConnectionError):
     """Raised when the LabOne server cannot be reached on the requested port."""
@@ -24,24 +27,7 @@ def init_session(host: str="mfli-torus.ethz.ch", port: int=8004) -> tk.Session:
     session : zhinst.toolkit.Session
         An instance of the Session class representing the connection to the LabOne server.
     """
-    try:   
-        session = tk.Session(host, port)
-    except Exception as e:
-        # ping the host to check if it's reachable
-        import subprocess
-        success = False
-        try:
-            subprocess.check_call(["ping", "-c", "1", host])
-            success = True
-        except subprocess.CalledProcessError:
-            raise ConnectionError(f"Cannot reach host {host}. Please check the hostname and your network connection.") from e
-        if success:
-            raise LabOneConnectionError(
-                f"The host {host} is reachable, but the LabOne server could not be connected to "
-                f"on port {port}. Please check that the LabOne server is running."
-            ) from e
-    # dev1 = session.connect_device("DEV1234")
-    return session
+    return tk.Session(host, port, allow_version_mismatch=True)
 
 def round_to_nearest_order_of_two(value: float) -> float:
     if value <= 0:
@@ -253,3 +239,135 @@ def get_phase_noise_direct(
         plt.show() 
     # return sub_results  
     return mean_values, frequencies
+
+def get_phase_trace(
+    host: str,
+    port: int,
+    serial: str,
+    channels: list[int] = [0],
+    sampling_rate: float = 20000,
+    no_samples: int = 10,
+    plot: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Acquire a phase trace from a demodulator channel.
+
+    Args:
+        host: LabOne server host.
+        port: LabOne server port.
+        serial: Device serial number.
+        channels: Demodulator channels to acquire data from. Defaults to [0].
+        sampling_rate: Requested demodulator output rate in samples per second.
+        no_samples: Number of phase samples to acquire.
+        plot: Whether to plot the acquired phase trace. Defaults to True.
+
+    Returns:
+        A tuple of phase values in radians and their relative times in seconds.
+
+    Raises:
+        ValueError: If the sampling rate, sample count, or channel is invalid.
+        TimeoutError: If the requested number of samples is not received in time.
+    """
+    if not np.isfinite(sampling_rate) or sampling_rate <= 0:
+        raise ValueError("sampling_rate must be a positive finite number.")
+    if isinstance(no_samples, bool) or not isinstance(no_samples, (int, np.integer)) or no_samples <= 0:
+        raise ValueError("no_samples must be a positive integer.")
+    if not isinstance(channels, (list, tuple)):
+        raise ValueError("channels must be a list or tuple of integers.")
+    if not all(isinstance(c, (int, np.integer)) and c >= 0 for c in channels):
+        raise ValueError("All channels must be non-negative integers.")
+
+    session = init_session(host, port)
+    device = session.devices[serial]
+
+    demodulators = [device.demods[c] for c in channels]
+    for demodulator in demodulators:
+        demodulator.rate(sampling_rate)
+    actual_sampling_rate = float(demodulators[0].rate())
+    if not np.isfinite(actual_sampling_rate) or actual_sampling_rate <= 0:
+        raise RuntimeError(f"Device returned an invalid demodulator rate: {actual_sampling_rate}.")
+
+    session.sync()
+    clockbase = float(session.daq_server.getDouble(f"/{serial}/clockbase"))
+    if not np.isfinite(clockbase) or clockbase <= 0:
+        raise RuntimeError(f"Device returned an invalid clockbase: {clockbase}.")
+
+    daq_module = session.modules.daq
+    subscriptions = [f"/{serial}/demods/{c}/sample.Theta" for c in channels]
+    daq_module.grid.mode(4)
+    daq_module.type(0)
+    daq_module.preview(1)
+    daq_module.grid.rows(1)
+    daq_module.grid.repetitions(1)
+    daq_module.grid.rowrepetition(1)
+    daq_module.grid.waterfall(1)
+    daq_module.grid.overwrite(1)
+    daq_module.device(serial)
+    daq_module.historylength(1)
+    daq_module.delay(0)
+    daq_module.spectrum.enable(0)
+    daq_module.grid.cols(no_samples)
+    daq_module.endless(0)
+
+    acquisition_duration = no_samples / actual_sampling_rate
+    deadline = time.monotonic() + max(5.0, 5 * acquisition_duration + 2.0)
+
+    for sub in subscriptions:
+        daq_module.subscribe(sub)
+    try:
+        daq_module.execute()
+        result = {}
+        while daq_module.progress() < 1.0 and not daq_module.finished():
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Timed out acquiring phase data from {serial} demodulator channels {channels}."
+                )
+            result = daq_module.read(clk_rate=clockbase)
+            time.sleep(0.05)
+        result = daq_module.read(clk_rate=clockbase)
+    finally:
+        daq_module.finish()
+        daq_module.unsubscribe("*")
+
+
+    phases = []
+    relative_times = []
+    for sub in subscriptions:
+        bursts = result.get(sub.lower(), [])
+        if not bursts:
+            raise RuntimeError(f"No phase data received from {sub}.")
+        if len(bursts) != 1:
+            raise RuntimeError(f"Expected one phase trace from {sub}, received {len(bursts)}.")
+        
+        bursts = result.get(sub.lower(), [])
+        phase = np.asarray(bursts[0].value, dtype=float).reshape(-1)
+        relative_time = np.asarray(bursts[0].time, dtype=float).reshape(-1)
+        if phase.size < no_samples or relative_time.size < no_samples:
+            raise RuntimeError(
+                f"Received {phase.size} phase samples and {relative_time.size} timestamps "
+                f"from {sub}; expected {no_samples}."
+            )
+        phase = phase[:no_samples]
+        relative_time = relative_time[:no_samples]
+        relative_time -= relative_time[0]
+        phases.append(phase)
+        relative_times.append(relative_time)
+
+    
+    
+
+    if plot:
+        fig, axs = plt.subplots(len(channels), 1, figsize=(10, 5 * len(channels)), sharex=True)
+        if len(channels) == 1:
+            axs = [axs]
+        for ax, channel, phase, relative_time in zip(axs, channels, phases, relative_times):
+            ax.plot(relative_time, phase, marker='o', linestyle='-', markersize=3)
+            ax.set_title(f"Phase Trace from {serial} Demodulator Channel {channel}")
+            ax.set_xlabel("Time (s)")
+            ax.set_ylabel("Phase (rad)")
+            ax.grid()
+
+        plt.tight_layout()
+        plt.show()
+
+    return phase, relative_time
