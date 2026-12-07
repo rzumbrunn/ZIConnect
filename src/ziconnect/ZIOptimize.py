@@ -3,6 +3,7 @@ import time
 import matplotlib.pyplot as plt
 import numpy as np
 import optuna
+import xarray as xr
 
 from ziconnect import ZICustomConnection
 
@@ -125,7 +126,7 @@ def test_pll_params(session, serial, P, I, D, F, actuation_BW, demod_BW, span, s
 
 
     
-    pn_no_pll, freqs = ZICustomConnection.get_phase_noise_direct_retry(
+    pn_no_pll = ZICustomConnection.get_phase_noise_direct_retry(
         session=session,
         serial=serial,
         channel=2,
@@ -137,18 +138,15 @@ def test_pll_params(session, serial, P, I, D, F, actuation_BW, demod_BW, span, s
     session.devices[serial].pids[0].i(I)
     session.devices[serial].pids[0].d(D)
     session.devices[serial].pids[0].dlimittimeconstant(F)
-    session.devices[serial].pids[0].limitupper(ctuation_BW / 2)
+    session.devices[serial].pids[0].limitupper(actuation_BW / 2)
     session.devices[serial].pids[0].limitlower(-actuation_BW / 2)
     session.devices[serial].pids[0].demod.timeconstant(1.0 / (2 * np.pi * demod_BW * 2))  # adjust filter time constant to match the aquisition bandwidth f_3db = (1/(2*pi * tau))
-data/power_remote/dev3917_20261123_111737data/power_remote/dev3917_20261123_111737
-
-     turn on PLL
-    session.devices[serial].[0]bl
+    session.devices[serial].pids[0].enable(1)
     # wait for the PLL to stabilize
     print("Waiting for PLL to stabilize...")
     time.sleep(settle_time)  
 
-    pn_with_pll, freqs = ZICustomConnection.get_phase_noise_direct_retry(
+    pn_with_pll = ZICustomConnection.get_phase_noise_direct_retry(
         session=session,
         serial=serial,
         channel=2,
@@ -157,9 +155,11 @@ data/power_remote/dev3917_20261123_111737data/power_remote/dev3917_20261123_1117
         no_samples=NO_SAMPLES,
         plot=False
     )
+    pn_no_pll, pn_with_pll = xr.align(pn_no_pll, pn_with_pll, join="exact")
+    freqs = pn_no_pll["frequency"].to_numpy()
     plt.figure(figsize=(10, 6))
-    plt.loglog(freqs, pn_no_pll, label="Without PLL", color="blue")
-    plt.loglog(freqs, pn_with_pll, label="With PLL", color="orange")
+    plt.loglog(freqs, pn_no_pll.to_numpy(), label="Without PLL", color="blue")
+    plt.loglog(freqs, pn_with_pll.to_numpy(), label="With PLL", color="orange")
     plt.title(f"Phase Noise Comparison for {serial} with PLL Parameters: P={P}, I={I}, D={D}, F={F}, BW={actuation_BW}")
     plt.xlabel("Frequency Offset (Hz)")
     plt.ylabel("Phase Noise (dBc/Hz)")
@@ -170,18 +170,24 @@ data/power_remote/dev3917_20261123_111737data/power_remote/dev3917_20261123_1117
     plt.savefig(f"data/phase_noise_comparison_{serial}_P{P}_I{I}_D{D}_F{F}_BW{actuation_BW}_demod_BW{demod_BW}_settle_time{settle_time}.png")
     plt.close()
 
-    np.savez(f"data/phase_noise_data_{serial}_P{P}_I{I}_D{D}_F{F}_BW{actuation_BW}.npz", freqs=freqs, pn_no_pll=pn_no_pll, pn_with_pll=pn_with_pll)
+    xr.Dataset(
+        {
+            "phase_noise_without_pll": pn_no_pll,
+            "phase_noise_with_pll": pn_with_pll,
+        }
+    ).to_netcdf(
+        f"data/phase_noise_data_{serial}_P{P}_I{I}_D{D}_F{F}_BW{actuation_BW}.nc"
+    )
 
     def scoring_function(freqs, pn_no_pll, pn_with_pll):
         # Define a frequency range of interest (e.g., 10 Hz to 10 kHz)
         freq_min = 1000
         freq_max = 40000
 
-        # Create a mask for the frequency range
-        mask = (freqs >= freq_min) & (freqs <= freq_max)
-
-        with_pll_integral = np.trapezoid(pn_with_pll[mask], freqs[mask])
-        without_pll_integral = np.trapezoid(pn_no_pll[mask], freqs[mask])
+        selected_with_pll = pn_with_pll.sel(frequency=slice(freq_min, freq_max))
+        selected_without_pll = pn_no_pll.sel(frequency=slice(freq_min, freq_max))
+        with_pll_integral = selected_with_pll.integrate("frequency").item()
+        without_pll_integral = selected_without_pll.integrate("frequency").item()
 
         # return with_pll_integral /   without_pll_integral  # The smaller the ratio, the better the PLL performance
         return with_pll_integral  # The smaller the integral, the better the PLL performance

@@ -5,7 +5,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import PyQt6
 import numpy as np
 import matplotlib.pyplot as plt
-
+import xarray as xr
 
 
 from ziconnect import ZICustomConnection
@@ -18,7 +18,9 @@ HOST = "exp-pc-torus.ethz.ch"
 PORT = 8004
 
 if __name__ == "__main__":
-    phase_values, relative_times, start_times = ZICustomConnection.get_phase_trace(
+
+
+    trace = ZICustomConnection.get_phase_trace(
         host=HOST,
         port=PORT,
         serial=SERIAL,
@@ -30,74 +32,100 @@ if __name__ == "__main__":
     )
 
 
-
     # ============== CROSS CORRELATION ANALYSIS ==============
-    # cross correlation between the two channels and extract correlation time
+    phase_values = trace["phase"] - trace["phase"].mean("sample")
+    channels = [int(channel) for channel in phase_values["channel"].to_numpy()]
+    dt = float(
+        trace["relative_time"]
+        .sel(channel=channels[0])
+        .diff("sample")
+        .median()
+    )
+    sample_count = phase_values.sizes["sample"]
+    lags = np.arange(-sample_count + 1, sample_count)
+    correlations = {}
+    for left_index, left_channel in enumerate(channels):
+        for right_channel in channels[left_index:]:
+            left = phase_values.sel(channel=left_channel).to_numpy()
+            right = phase_values.sel(channel=right_channel).to_numpy()
+            correlations[f"channel_{left_channel}_{right_channel}"] = (
+                "lag",
+                np.correlate(left, right, mode="full"),
+            )
+    correlations = xr.Dataset(
+        correlations,
+        coords={"lag": lags, "lag_time": ("lag", lags * dt)},
+    )
+    correlations["lag"].attrs["units"] = "samples"
+    correlations["lag_time"].attrs["units"] = "s"
+    for variable in correlations.data_vars:
+        correlations[variable].attrs["units"] = "rad^2"
 
-    phase_values = phase_values - np.mean(phase_values, axis=1, keepdims=True)
+    correlation_time = int(
+        correlations[f"channel_{channels[0]}_{channels[1]}"].idxmax("lag").item()
+    )
+    print(
+        f"Correlation lag between channels {channels[0]} and {channels[1]}: "
+        f"{correlation_time} samples ({correlation_time * dt:.6g} s)"
+    )
 
-
-
-
-    c00 = np.correlate(phase_values[0], phase_values[0], mode='full')
-    c01 = np.correlate(phase_values[0], phase_values[1], mode='full')
-    c11 = np.correlate(phase_values[1], phase_values[1], mode='full')
-    c02 = np.correlate(phase_values[0], phase_values[2], mode='full')
-    c12 = np.correlate(phase_values[1], phase_values[2], mode='full')
-    c22 = np.correlate(phase_values[2], phase_values[2], mode='full')
-
-    dt = relative_times[0][1] - relative_times[0][0]
-    cc_time = np.linspace(-len(phase_values[0]*dt), len(phase_values[0]*dt), len(c01))
-
-    #extract correlation time from cross correlation
-    correlation_time = np.argmax(c01) - len(phase_values[0]) + 1
-    print(f"Correlation time between channel 2 and 3: {correlation_time} samples, which corresponds to {correlation_time/20000} seconds")
-
-    # plot the autocorrelation and cross correlation with correlation time as a decay line
-
-
-
-    fig, axs = plt.subplots(3,3, figsize=(10, 10))
+    fig, axs = plt.subplots(3, 3, figsize=(10, 10))
     plt.subplots_adjust(hspace=0.3, wspace=0.3)
-    axs[0,0].plot(cc_time, c00)
-    axs[0,0].set_title("Autocorrelation Channel 2")
-    axs[0,1].plot(cc_time, c01)
-    axs[0,1].set_title("Cross-correlation Channel 2 and 3")
-    axs[1,1].plot(cc_time, c11)
-    axs[1,1].set_title("Autocorrelation Channel 3")
-    axs[1,0].axis('off')
-    axs[0,2].plot(cc_time, c02)
-    axs[0,2].set_title("Cross-correlation Channel 2 and 5")
-    axs[1,2].plot(cc_time, c12)
-    axs[1,2].set_title("Cross-correlation Channel 3 and 5")
-    axs[2,0].axis('off')
-    axs[2,1].axis('off')
-    axs[2,2].plot(cc_time, c22)
-    axs[2,2].set_title("Autocorrelation Channel 5")
+    plot_pairs = {
+        (0, 0): (channels[0], channels[0]),
+        (0, 1): (channels[0], channels[1]),
+        (1, 1): (channels[1], channels[1]),
+        (0, 2): (channels[0], channels[2]),
+        (1, 2): (channels[1], channels[2]),
+        (2, 2): (channels[2], channels[2]),
+    }
+    for position, (left_channel, right_channel) in plot_pairs.items():
+        correlation = correlations[f"channel_{left_channel}_{right_channel}"]
+        axs[position].plot(
+            correlations["lag_time"].to_numpy(),
+            correlation.to_numpy(),
+        )
+        relation = "Autocorrelation" if left_channel == right_channel else "Cross-correlation"
+        axs[position].set_title(f"{relation} Channels {left_channel} and {right_channel}")
     for ax in axs.flat:
-        ax.set_xlabel("Lag")
+        ax.set_xlabel("Lag (s)")
         ax.set_ylabel("Correlation")
-        ax.axvline(x=correlation_time, color='r', linestyle='--', label='Correlation Time')
-        ax.legend() 
+        ax.axvline(x=correlation_time * dt, color="r", linestyle="--", label="Correlation lag")
+        ax.legend()
+    for position in ((1, 0), (2, 0), (2, 1)):
+        axs[position].axis("off")
     plt.show(block=False)
-
 
     ## ============== ALAN VARIANCE ANALYSIS ==============
     import allantools as at
 
-    # calculate allan deviation for both channels
-    adev_ch2 = at.oadev(phase_values[0], rate=200, data_type='freq', taus='octave')
-    adev_ch3 = at.oadev(phase_values[1], rate=200, data_type='freq', taus='octave')
-    adev_ch5 = at.oadev(phase_values[2], rate=200, data_type='freq', taus='octave')
-
-    # plot allan deviation for both in the same plot
+    allan_results = {}
+    for channel in channels:
+        tau, deviation, *_ = at.oadev(
+            phase_values.sel(channel=channel).to_numpy(),
+            rate=1 / dt,
+            data_type="freq",
+            taus="octave",
+        )
+        allan_results[f"channel_{channel}"] = xr.DataArray(
+            deviation,
+            dims=("tau",),
+            coords={"tau": tau},
+            name=f"allan_deviation_channel_{channel}",
+        )
+    allan_data = xr.Dataset(allan_results)
+    allan_data["tau"].attrs["units"] = "s"
     plt.figure(figsize=(10, 5))
-    plt.loglog(adev_ch2[0], adev_ch2[1], label='Channel 2')
-    plt.loglog(adev_ch3[0], adev_ch3[1], label='Channel 3')
-    plt.loglog(adev_ch5[0], adev_ch5[1], label='Channel 5')
-    plt.xlabel('Tau (s)')
-    plt.ylabel('Allan Deviation')
-    plt.title('Allan Deviation for Channel 2, 3 and 5')
+    for channel in channels:
+        curve = allan_data[f"channel_{channel}"]
+        plt.loglog(
+            curve["tau"].to_numpy(),
+            curve.to_numpy(),
+            label=f"Channel {channel}",
+        )
+    plt.xlabel("Tau (s)")
+    plt.ylabel("Allan Deviation")
+    plt.title("Allan Deviation by Channel")
     plt.legend()
     plt.grid()
 

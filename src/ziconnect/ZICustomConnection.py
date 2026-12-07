@@ -4,6 +4,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import matplotlib
 import numpy as np
+import xarray as xr
 import zhinst.toolkit as tk
 
 # use qt6 backend for matplotlib
@@ -44,7 +45,7 @@ def get_phase_noise_direct_retry(
     frequency_res: float = 10,
     no_samples: int = 10,
     plot: bool = True,
-):
+) -> xr.DataArray:
     """
     get_phase_noise_direct_retry Gets the phase noise from the PLL. If none data is returned, tries again until it works, or until backoff is reached
 
@@ -59,7 +60,7 @@ def get_phase_noise_direct_retry(
     """
     for attempt in range(retries):
         try:
-            pn, freqs =  get_phase_noise_direct(
+            phase_noise = get_phase_noise_direct(
                 session=session,
                 serial=serial,
                 channel=channel,
@@ -68,9 +69,9 @@ def get_phase_noise_direct_retry(
                 no_samples=no_samples,
                 plot=plot, 
             )
-            if np.isnan(np.sum(pn)):
-                raise ValueError("Received NaN values in phase noise data.")
-            return pn, freqs
+            if not np.isfinite(phase_noise.to_numpy()).all():
+                raise ValueError("Received non-finite values in phase noise data.")
+            return phase_noise
 
         except ValueError as e:
             print(f"Attempt {attempt + 1} failed: {e}")
@@ -90,7 +91,7 @@ def get_phase_noise_direct(
     no_samples: int = 10,
     plot: bool = True,
     reference_data_path: str | Path | None = None,
-):
+) -> xr.DataArray:
     """
     get_phase_noise_direct _summary_
 
@@ -106,7 +107,7 @@ def get_phase_noise_direct(
         reference_data_path (str | Path | None, optional): _description_. Defaults to None.
 
     Returns:
-        _type_: _description_
+        xarray.DataArray: Mean phase-noise spectrum indexed by frequency.
     """
     # session = init_session(host, port)
     daq_module = session.modules.daq
@@ -186,13 +187,27 @@ def get_phase_noise_direct(
             freq_num = headers['gridcols'][0] # number of bins
 
 
-            values = d.value.T # for theta, that value is in rad^2/Hz
+            frequencies = np.asarray(d.frequency)
+            spectra = np.asarray(d.value).T
+            values = xr.DataArray(
+                spectra,
+                dims=("frequency", "average"),
+                coords={
+                    "frequency": frequencies,
+                    "average": np.arange(spectra.shape[1]),
+                },
+                name="phase_noise_spectrum",
+            )
             values = values *2 # both sided spectrum? (TODO: check if this is correct)
             values = values * (180 / np.pi) ** 2 # convert to deg^2, as in LabOne
             values = values/ (normalized_equivalent_noise_bandwidth[0] * freq_delta)  # convert to deg^2/Hz, as in LabOne
-            # values = values/normalized_equivalent_noise_bandwidth[0]  Not sure if this is correct.
-            mean_values = np.mean(values, axis=1)
-            frequencies = d.frequency
+            values.attrs["units"] = "deg^2/Hz"
+            values.coords["frequency"].attrs["units"] = "Hz"
+            mean_values = values.mean(dim="average")
+            mean_values.attrs.update(
+                units="deg^2/Hz",
+                long_name="Mean phase-noise power spectral density",
+            )
             freq_range = [
                 frequencies[0],    
                 frequencies[-1],
@@ -201,21 +216,31 @@ def get_phase_noise_direct(
 
             ref_data = np.loadtxt('data/tmp/dev13087_demods_2_sample_theta_fft_abs_pwr_avg_00001.csv', delimiter=";", skiprows=1)
             # ref_freqs = ref_data[:, 1]
-            ref_values = ref_data[:, 2] * (180 / np.pi) ** 2  # Convert to deg^2, as in LabOne
-            ref_values = ref_values / (normalized_equivalent_noise_bandwidth[0] * freq_delta)  # convert to deg^2/Hz, as in LabOne
-            ref_freqs = np.linspace(freq_range[0], freq_range[1], len(ref_values))  # Create a frequency array for the reference data
-
-            #resample the reference data to match the frequencies of the acquired data
-            from scipy.interpolate import interp1d
-            interp_func = interp1d(ref_freqs, ref_values, kind='linear', fill_value="extrapolate")
-            ref_values = interp_func(frequencies) 
+            ref_values = ref_data[:, 2] * (180 / np.pi) ** 2
+            ref_values = ref_values / (normalized_equivalent_noise_bandwidth[0] * freq_delta)
+            ref_freqs = np.linspace(freq_range[0], freq_range[1], len(ref_values))
+            reference = xr.DataArray(
+                ref_values,
+                dims=("frequency",),
+                coords={"frequency": ref_freqs},
+                name="reference_phase_noise",
+                attrs={"units": "deg^2/Hz"},
+            )
+            ref_values = reference.interp(
+                frequency=values["frequency"],
+                kwargs={"fill_value": "extrapolate"},
+            )
+            ref_values.coords["frequency"].attrs["units"] = "Hz"
             # Resample the real data to match the reference frequencies
             # interp_func = interp1d(frequencies, values, kind='linear', fill_value="extrapolate")
             # values = interp_func(ref_freqs)  # Interpolate reference values to match the acquired frequencies
             # frequencies = ref_freqs  # Update frequencies to match the reference frequencies
 
             # print average ratio
-            print(f"Average ratio of measured to reference: {np.mean(mean_values[100:] / ref_values[100:])}")
+            print(
+                "Average ratio of measured to reference: "
+                f"{(mean_values.isel(frequency=slice(100, None)) / ref_values.isel(frequency=slice(100, None))).mean().item()}"
+            )
 
 
             print("SET")
@@ -224,9 +249,9 @@ def get_phase_noise_direct(
             print(f"frequency span: {freq_range[1] - freq_range[0]} Hz, frequency res: {freq_delta} Hz - Bins {freq_num}") 
             if plot:
                 plt.figure(figsize=(10, 5))
-                plt.plot(frequencies, values, alpha=0.4) # not sure if this is correct. But this qualitatively matches the web ui. For more info see: https://www.zhinst.com/ch/en/blogs/how-control-spectral-leakage-window-functions-labone/ 
-                plt.plot(frequencies, mean_values, color='black', linewidth=2, label='Mean')
-                plt.plot(frequencies, ref_values, color='red', linewidth=2, label='Reference')
+                plt.plot(frequencies, values.to_numpy(), alpha=0.4)
+                plt.plot(frequencies, mean_values.to_numpy(), color='black', linewidth=2, label='Mean')
+                plt.plot(frequencies, ref_values.to_numpy(), color='red', linewidth=2, label='Reference')
                 #plt.plot(frequencies, np.nan_to_num(mean_values/ref_values), color='black', linewidth=2, label='Measured')
                 plt.title(rf"Subscription: {sub} - Data Point {i}: Frequency Resolution: {freq_delta:.2f} Hz - BW: {bandwidth[0]:.2f} Hz ")
                 plt.xlabel("Frequency (Hz)")
@@ -238,18 +263,18 @@ def get_phase_noise_direct(
     if plot:
         plt.show() 
     # return sub_results  
-    return mean_values, frequencies
+    return mean_values.rename("phase_noise")
 
 def get_phase_trace(
     host: str,
     port: int,
     serial: str,
-    channels: list[int] = [0],
+    channels: list[int] | tuple[int, ...] = (0,),
     sampling_rate: float = 20000,
     no_samples: int = 10,
     plot: bool = True,
     verbose: bool = False,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> xr.Dataset:
     """
     Acquire a phase trace from a demodulator channel.
 
@@ -264,7 +289,8 @@ def get_phase_trace(
         verbose: Whether to print verbose output. Defaults to False.
 
     Returns:
-        A tuple of phase values in radians and their relative times in seconds.
+        Dataset containing phase(channel, sample), relative_time(channel, sample),
+        and start_time(channel), with channel and sample coordinates.
 
     Raises:
         ValueError: If the sampling rate, sample count, or channel is invalid.
@@ -276,8 +302,12 @@ def get_phase_trace(
         raise ValueError("no_samples must be a positive integer.")
     if not isinstance(channels, (list, tuple)):
         raise ValueError("channels must be a list or tuple of integers.")
+    if not channels:
+        raise ValueError("channels must contain at least one demodulator channel.")
     if not all(isinstance(c, (int, np.integer)) and c >= 0 for c in channels):
         raise ValueError("All channels must be non-negative integers.")
+    if len(set(channels)) != len(channels):
+        raise ValueError("channels must not contain duplicates.")
 
     session = init_session(host, port)
     device = session.devices[serial]
@@ -352,7 +382,7 @@ def get_phase_trace(
         
         bursts = result.get(sub.lower(), [])
         phase = np.asarray(bursts[0].value, dtype=float).reshape(-1)
-        relative_time = np.asarray(bursts[0].time, dtype=float).reshape(-1)
+        relative_time = np.asarray(bursts[0].time, dtype=float).reshape(-1).copy()
         if phase.size < no_samples or relative_time.size < no_samples:
             raise RuntimeError(
                 f"Received {phase.size} phase samples and {relative_time.size} timestamps "
@@ -360,27 +390,67 @@ def get_phase_trace(
             )
         phase = phase[:no_samples]
         relative_time = relative_time[:no_samples]
+        start_times.append(float(relative_time[0]))
         relative_time -= relative_time[0]
         phases.append(phase)
         relative_times.append(relative_time)
-        start_times.append(relative_time[0])
 
-    
-
-    first_start_time = start_times[0] 
-    phases = np.array(phases)
-    phases = np.unwrap(phases, axis=1)
+    sample_coordinate = np.arange(no_samples)
+    phase_values = np.unwrap(np.asarray(phases), axis=1)
+    phase_data = xr.DataArray(
+        phase_values,
+        dims=("channel", "sample"),
+        coords={"channel": channels, "sample": sample_coordinate},
+        name="phase",
+        attrs={"units": "rad"},
+    )
+    relative_time_data = xr.DataArray(
+        np.asarray(relative_times),
+        dims=("channel", "sample"),
+        coords={"channel": channels, "sample": sample_coordinate},
+        name="relative_time",
+        attrs={"units": "s"},
+    )
+    trace = xr.Dataset(
+        {
+            "phase": phase_data,
+            "relative_time": relative_time_data,
+            "start_time": (
+                "channel",
+                np.asarray(start_times),
+                {"units": "s"},
+            ),
+        },
+        attrs={"sampling_rate": actual_sampling_rate, "sampling_rate_units": "Hz"},
+    )
 
     if plot:
         fig, axs = plt.subplots(len(channels), 1, figsize=(10, 5 * len(channels)), sharex=True)
 
-        std_dev = np.max([np.std(phase) for phase in phases])
-        y_lims = [(np.mean(p) - 3 * std_dev, np.mean(p) + 3 * std_dev) for p in phases]
+        std_dev = float(trace["phase"].std("sample").max())
+        y_lims = [
+            (
+                float(trace["phase"].sel(channel=channel).mean()) - 3 * std_dev,
+                float(trace["phase"].sel(channel=channel).mean()) + 3 * std_dev,
+            )
+            for channel in channels
+        ]
         
         if len(channels) == 1:
             axs = [axs]
-        for ax, channel, phase, relative_time, start_time, y_lim in zip(axs, channels, phases, relative_times, start_times, y_lims):
-            ax.plot(relative_time + start_time - first_start_time, phase, marker='o', linestyle='-', markersize=3)
+        first_start_time = start_times[0]
+        for ax, channel, start_time, y_lim in zip(axs, channels, start_times, y_lims):
+            channel_trace = trace.sel(channel=channel)
+            aligned_time = (
+                channel_trace["relative_time"] + start_time - first_start_time
+            )
+            ax.plot(
+                aligned_time.to_numpy(),
+                channel_trace["phase"].to_numpy(),
+                marker="o",
+                linestyle="-",
+                markersize=3,
+            )
             ax.set_title(f"Phase Trace from {serial} Demodulator Channel {channel}")
             ax.set_xlabel("Time (s)")
             ax.set_ylim(*y_lim)
@@ -390,5 +460,4 @@ def get_phase_trace(
         plt.tight_layout()
         plt.show(block=False)
 
-
-    return phases, relative_times, start_times
+    return trace

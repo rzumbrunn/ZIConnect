@@ -1,10 +1,21 @@
 import time
+from pathlib import Path
 
-import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-from pynufft import NUFFT
+import numpy as np
+import xarray as xr
 import allantools as at
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from ziconnect.contiunuous_power_acquisition import open_acquisition_dataset
+
+
+def _select_waveform_before(data: xr.Dataset, end_time: float) -> xr.DataArray:
+    return data["wave"].where(data["time"] < end_time, drop=True)
 
 
 
@@ -39,57 +50,74 @@ def main():
         downsample_factor = run["downsample_factor"]
 
 
-        data = np.load(f"{run_dir}/downsampled_100.npz")
+        netcdf_path = Path(run_dir) / "downsampled_100.nc"
+        data_path = (
+            netcdf_path
+            if netcdf_path.exists()
+            else Path(run_dir) / "downsampled_100.npz"
+        )
+        data = open_acquisition_dataset(data_path)
 
-        wave, times = data["wave"], data["times"]
-
-        # host_timestamps = data["host_timestamps"]
-        times_sort = np.argsort(times)
-        wave = wave[times_sort]
-        times = times[times_sort]
-
-        start_time = int(data["timestamp_host"])
-
+        data = data.sortby("time")
+        start_time = int(data.attrs["timestamp_host"])
 
         tend = 10000  # seconds
-        wave = wave[times < tend]
-        times = times[times < tend]
+        wave = _select_waveform_before(data, tend)
+        times = wave["time"].to_numpy()
 
 
-        print(f"Loaded waveform data from {run_dir}/downsampled_100.npz", f"Waveform length: {len(wave)}")
+        print(f"Loaded waveform data from {data_path}", f"Waveform length: {wave.sizes['sample']}")
 
         ds_factor = 1
         plot_ds_factor = 100
 
-        wave_ds = wave[::ds_factor] #/ np.average(wave[::ds_factor])  # Downsampled waveform, normalized
-        t_ds = times[::ds_factor] - times[0]  # Downsampled time array, starting from 0
+        wave_ds = wave.isel(sample=slice(None, None, ds_factor))
+        t_ds = times[::ds_factor] - times[0]
 
         currcol = 1
 
-        fig.add_trace(go.Scatter(x=t_ds[::plot_ds_factor], y=wave_ds[::plot_ds_factor], opacity=0.7, mode="lines", name=f"Waveform {title}"), row=1, col=currcol); currcol += 1
+        fig.add_trace(go.Scatter(x=t_ds[::plot_ds_factor], y=wave_ds.to_numpy()[::plot_ds_factor], opacity=0.7, mode="lines", name=f"Waveform {title}"), row=1, col=currcol); currcol += 1
         # add start and end host time in datetime format (rotated 90 degrees) as annotation
         fig.add_annotation(x=t_ds[0] + (t_ds[-1] - t_ds[0]) * 0.1* i, y=0, xref="x", yref="y", text=fr"Start run {title}: {time.ctime(start_time)}", showarrow=True, arrowhead=1, ax=0, ay=-40, row=1, col=currcol-1, textangle=-90)
         fig.add_annotation(x=t_ds[-1] + (t_ds[-1] - t_ds[0]) * 0.1* i, y=0, xref="x", yref="y", text=fr"End run {title}: {time.ctime(start_time+ t_ds[-1])}", showarrow=True, arrowhead=1, ax=0, ay=-40, row=1, col=currcol-1, textangle=-90)
 
         # #standard fft
-        resampled_wave = np.interp(np.linspace(t_ds[0], t_ds[-1], len(t_ds)), t_ds, wave_ds)
-        resampled_t = np.linspace(t_ds[0], t_ds[-1], len(t_ds))
+        resampled_wave = np.interp(
+            np.linspace(t_ds[0], t_ds[-1], wave_ds.size),
+            t_ds,
+            wave_ds.to_numpy(),
+        )
+        resampled_t = np.linspace(t_ds[0], t_ds[-1], wave_ds.size)
 
         # freqs = np.fft.fftshift(np.fft.fftfreq(len(wave_ds), d=(t_ds[1] - t_ds[0])))
         # fft_data = np.fft.fftshift(np.fft.fft(wave_ds))
         freqs = np.fft.fftshift(np.fft.fftfreq(len(resampled_wave), d=(resampled_t[1] - resampled_t[0])))
         fft_data = 1/len(resampled_wave) *   np.fft.fftshift(np.fft.fft(resampled_wave))
+        fft_spectrum = xr.DataArray(
+            np.abs(fft_data),
+            dims=("frequency",),
+            coords={"frequency": freqs},
+            name="fft_magnitude",
+        )
+        fft_spectrum.coords["frequency"].attrs["units"] = "Hz"
 
         # downsampled for plotting
         ds_factor_fft = 10
         
       
-        fig.add_trace(go.Scatter(x=freqs[::ds_factor_fft], y=np.abs(fft_data[::ds_factor_fft]), opacity=0.7, mode="lines", name=f"FFT Magnitude {title}"), row=1, col=currcol); currcol += 1
+        fig.add_trace(go.Scatter(x=fft_spectrum["frequency"].to_numpy()[::ds_factor_fft], y=fft_spectrum.to_numpy()[::ds_factor_fft], opacity=0.7, mode="lines", name=f"FFT Magnitude {title}"), row=1, col=currcol); currcol += 1
 
         # alan variance
         # taus = np.logspace(-2, 6, num=20)  # Tau values from 1 ms to 1000 s
-        adev = at.oadev(wave_ds, rate=1/(t_ds[1]-t_ds[0]), data_type='freq', taus='octave')  # Calculate Allan deviation
-        fig.add_trace(go.Scatter(x=adev[0], y=adev[1], opacity=0.7, mode="lines", name=f" Allan Variance {title}"), row=1, col=currcol); currcol += 1
+        adev = at.oadev(wave_ds.to_numpy(), rate=1/(t_ds[1]-t_ds[0]), data_type='freq', taus='octave')  # Calculate Allan deviation
+        allan_deviation = xr.DataArray(
+            adev[1],
+            dims=("tau",),
+            coords={"tau": adev[0]},
+            name="allan_deviation",
+        )
+        allan_deviation.coords["tau"].attrs["units"] = "s"
+        fig.add_trace(go.Scatter(x=allan_deviation["tau"].to_numpy(), y=allan_deviation.to_numpy(), opacity=0.7, mode="lines", name=f" Allan Variance {title}"), row=1, col=currcol); currcol += 1
 
 
 

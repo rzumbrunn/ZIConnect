@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import xarray as xr
 
 from ziconnect import ZICustomConnection
 
@@ -84,32 +85,39 @@ class FakeSession:
         self.synced = True
 
 
-def test_get_phase_trace_returns_native_theta_and_relative_time(monkeypatch):
+def test_get_phase_trace_returns_labeled_phase_and_time(monkeypatch):
     subscription = "/dev1234/demods/1/sample.Theta"
     session = FakeSession(
         {
             subscription.lower(): [
                 SimpleNamespace(
                     value=np.array([[0.1, 0.2, 0.3, 0.4]]),
-                    time=np.array([0, 0.001, 0.002, 0.003]),
+                    time=np.array([1.0, 1.001, 1.002, 1.003]),
                 )
             ]
         }
     )
     monkeypatch.setattr(ZICustomConnection, "init_session", lambda host, port: session)
 
-    phase, relative_time = ZICustomConnection.get_phase_trace(
+    trace = ZICustomConnection.get_phase_trace(
         "localhost",
         8004,
         "dev1234",
-        channel=1,
+        channels=[1],
         sampling_rate=1000,
         no_samples=3,
         plot=False,
     )
 
-    np.testing.assert_array_equal(phase, [0.1, 0.2, 0.3])
-    np.testing.assert_allclose(relative_time, [0, 0.001, 0.002])
+    assert isinstance(trace, xr.Dataset)
+    assert trace["phase"].dims == ("channel", "sample")
+    assert trace["relative_time"].dims == ("channel", "sample")
+    assert trace["phase"].sel(channel=1).attrs["units"] == "rad"
+    np.testing.assert_array_equal(trace["phase"].sel(channel=1), [0.1, 0.2, 0.3])
+    np.testing.assert_allclose(
+        trace["relative_time"].sel(channel=1), [0, 0.001, 0.002]
+    )
+    assert trace["start_time"].sel(channel=1).item() == 1.0
     assert session.demodulators[1].sampling_rate == 1000
     assert session.daq_module.subscribed_path == subscription
     assert session.daq_module.grid.cols.value == 3
@@ -143,6 +151,42 @@ def test_get_phase_trace_rejects_non_positive_sampling_rate(monkeypatch):
         ZICustomConnection.get_phase_trace(
             "localhost", 8004, "dev1234", sampling_rate=0
         )
+
+
+def test_get_phase_trace_rejects_empty_channels(monkeypatch):
+    monkeypatch.setattr(
+        ZICustomConnection,
+        "init_session",
+        lambda host, port: pytest.fail("Should not connect without channels."),
+    )
+
+    with pytest.raises(ValueError, match="at least one"):
+        ZICustomConnection.get_phase_trace(
+            "localhost", 8004, "dev1234", channels=[], plot=False
+        )
+
+
+def test_get_phase_noise_retry_preserves_labeled_spectrum(monkeypatch):
+    expected = xr.DataArray(
+        [1.0, 2.0],
+        dims=("frequency",),
+        coords={"frequency": [10.0, 20.0]},
+        name="phase_noise",
+    )
+    monkeypatch.setattr(
+        ZICustomConnection,
+        "get_phase_noise_direct",
+        lambda **kwargs: expected,
+    )
+
+    result = ZICustomConnection.get_phase_noise_direct_retry(
+        session=None,
+        serial="dev1234",
+        retries=1,
+        plot=False,
+    )
+
+    xr.testing.assert_identical(result, expected)
 
 
 def test_init_session_allows_version_mismatch_and_propagates_errors(monkeypatch):

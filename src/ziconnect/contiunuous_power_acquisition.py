@@ -10,23 +10,100 @@ Output layout (one folder per acquisition):
 
     <out_dir>/<serial>_<YYYYmmdd_HHMMSS>/
         meta.json                 # acquisition-wide parameters
-        sample_00000.npz          # wave, dt, fs, t_start, index, ...
-        sample_00001.npz
+        sample_00000.nc           # wave(sample), time(sample), acquisition attributes
+        sample_00001.nc
         ...
 """
 
 import json
 import math
-import os
 import time
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+import xarray as xr
 import zhinst.toolkit as tk
 
 SCOPE_INDEX = 0
 MIN_SCOPE_LENGTH = 4096  # smallest record length we ask the scope for
+
+
+def _dataset_from_wave(
+    wave: np.ndarray,
+    dt: float,
+    attrs: dict,
+) -> xr.Dataset:
+    sample = np.arange(len(wave))
+    data = xr.Dataset(
+        {
+            "wave": (
+                "sample",
+                np.asarray(wave, dtype=np.float64),
+            )
+        },
+        coords={
+            "sample": sample,
+            "time": ("sample", sample * dt),
+        },
+        attrs=_netcdf_attributes(attrs),
+    )
+    data["time"].attrs["units"] = "s"
+    data["sample"].attrs["long_name"] = "Sample index"
+    data.attrs.setdefault("fs_units", "Hz")
+    data.attrs.setdefault("dt_units", "s")
+    return data
+
+
+def _netcdf_attributes(attrs: dict) -> dict:
+    """Encode large integers as strings for compatibility with NetCDF3 backends."""
+    encoded = {}
+    for key, value in attrs.items():
+        if isinstance(value, np.generic):
+            value = value.item()
+        if isinstance(value, int) and not isinstance(value, bool):
+            if not np.iinfo(np.int32).min <= value <= np.iinfo(np.int32).max:
+                value = str(value)
+        encoded[key] = value
+    return encoded
+
+
+def open_acquisition_dataset(path: str | Path) -> xr.Dataset:
+    """Load a NetCDF acquisition dataset or adapt a legacy NPZ file to xarray."""
+    path = Path(path)
+    if path.suffix.lower() != ".npz":
+        dataset = xr.load_dataset(path)
+        if "timestamp_device" in dataset.attrs:
+            dataset.attrs["timestamp_device"] = int(
+                dataset.attrs["timestamp_device"]
+            )
+        return dataset
+
+    with np.load(path, allow_pickle=False) as saved:
+        wave = np.asarray(saved["wave"])
+        attrs = {
+            key: saved[key].item()
+            for key in saved.files
+            if key not in {"wave", "times", "host_timestamps"}
+            and saved[key].ndim == 0
+        }
+        dt = float(attrs.get("dt", 1.0))
+        dataset = _dataset_from_wave(wave, dt, attrs)
+        if "times" in saved.files:
+            dataset = dataset.assign_coords(time=("sample", saved["times"]))
+        if "host_timestamps" in saved.files:
+            host_timestamps = np.asarray(saved["host_timestamps"], dtype=np.float64)
+            dataset["host_timestamps"] = ("record", host_timestamps)
+            dataset = dataset.assign_coords(record=np.arange(len(host_timestamps)))
+    dataset["time"].attrs["units"] = "s"
+    return dataset
+
+
+def _sample_files(directory: Path) -> list[Path]:
+    """Return one file per sample, preferring NetCDF when both formats exist."""
+    files = {path.stem: path for path in directory.glob("sample_*.npz")}
+    files.update({path.stem: path for path in directory.glob("sample_*.nc")})
+    return [files[key] for key in sorted(files)]
 
 
 def _next_pow2(n: int) -> int:
@@ -155,16 +232,17 @@ def acquire_power(
                 wave = np.asarray(rec[0]["wave"])  # (channels, samples)
                 wave = wave[0] if wave.ndim > 1 else wave
 
-                np.savez(
-                    run_dir / f"sample_{saved:05d}.npz",
-                    wave=wave.astype(np.float64),
-                    index=saved,
-                    fs=fs,
-                    dt=dt,
-                    n_points=len(wave),
-                    freq_res=fs / len(wave),
-                    timestamp_device=ts,  # device clock ticks (clockbase)
-                    timestamp_host=time.time(),
+                attrs = {
+                    "index": int(saved),
+                    "fs": float(fs),
+                    "dt": float(dt),
+                    "n_points": int(len(wave)),
+                    "freq_res": float(fs / len(wave)),
+                    "timestamp_device": int(ts),
+                    "timestamp_host": float(time.time()),
+                }
+                _dataset_from_wave(wave, dt, attrs).to_netcdf(
+                    run_dir / f"sample_{saved:05d}.nc"
                 )
                 saved += 1
                 print(f"Saved record {saved}/{n_records}", end="\r")
@@ -186,78 +264,98 @@ def acquire_power(
     return run_dir
 
 
-def load_samples(run_dir: str | Path, num_samples: int | None = None) -> tuple[dict, list[np.ndarray]]:
-    """Load all saved samples of one acquisition. Returns (meta, list_of_waves)."""
+def load_samples(
+    run_dir: str | Path, num_samples: int | None = None
+) -> tuple[dict, list[xr.DataArray]]:
+    """Load acquisition samples as xarray DataArrays. Returns (meta, list_of_waves)."""
     run_dir = Path(run_dir)
     meta = json.loads((run_dir / "meta.json").read_text())
     waves = []
-    for f in sorted(run_dir.glob("sample_*.npz")):
+    for f in _sample_files(run_dir):
         if num_samples is not None and len(waves) >= num_samples:
             break
-        waves.append(np.load(f)["wave"])
+        waves.append(open_acquisition_dataset(f)["wave"])
     return meta, waves
 
 def downsample(run_dir: str | Path, factor: int, verbose: bool = False) -> None:
-    """Downsample all saved samples of one acquisition by the given factor."""
+    """Downsample samples and write the results as NetCDF datasets."""
+    if isinstance(factor, bool) or not isinstance(factor, (int, np.integer)) or factor <= 0:
+        raise ValueError("factor must be a positive integer.")
     run_dir = Path(run_dir)
     (run_dir / "ds").mkdir(parents=True, exist_ok=True)
-    for f in sorted(run_dir.glob("sample_*.npz")):
+    for f in _sample_files(run_dir):
         if verbose:
             print(f"Downsampling {f} by factor {factor}...")
-        data = np.load(f)
-        wave = data["wave"]
-        wave_ds = wave[::factor]
-        np.savez(
-            # run_dir + "/ds/" + f.with_suffix("").name+".npz",
-            os.path.join(run_dir, "ds", f.with_suffix("").name + ".npz"),
-            wave=wave_ds.astype(np.float64),
-            index=data["index"],
-            fs=data["fs"] / factor,
-            dt=data["dt"] * factor,
-            n_points=len(wave_ds),
-            freq_res=data["freq_res"] * factor,
-            timestamp_device=data["timestamp_device"],
-            timestamp_host=data["timestamp_host"],
+        data = open_acquisition_dataset(f)
+        dt = float(data.attrs["dt"]) * factor
+        wave_ds = data["wave"].isel(sample=slice(None, None, factor))
+        attrs = dict(data.attrs)
+        attrs.update(
+            fs=float(data.attrs["fs"]) / factor,
+            dt=dt,
+            n_points=int(wave_ds.sizes["sample"]),
+            freq_res=float(data.attrs["freq_res"]) * factor,
         )
+        _dataset_from_wave(wave_ds.to_numpy(), dt, attrs).to_netcdf(
+            run_dir / "ds" / f.with_suffix(".nc").name
+        )
+
 def collect_downsampled(run_dir: str | Path, factor: int, verbose: bool = False) -> None:
-    """Collect all downsampled samples of one acquisition into a single file."""
+    """Collect downsampled samples into one labeled NetCDF dataset."""
     run_dir = Path(run_dir)
     ds_dir = run_dir / "ds"
     if not ds_dir.exists():
         raise FileNotFoundError(f"Downsampled directory {ds_dir} does not exist.")
-    waves = []
-    times = []
-    t0 = 0
-    td0 = 0
+    files = _sample_files(ds_dir)
+    if not files:
+        raise FileNotFoundError(f"No downsampled sample files found in {ds_dir}.")
 
-    host_timestamps = []
-    for f in sorted(ds_dir.glob("sample_*.npz")):
+    records = []
+    for f in files:
         if verbose:
             print(f"Loading {f}...")
-        data = np.load(f)
-        if t0 == 0:
-            t0 = data["timestamp_host"]
-        if td0 == 0:
-            td0 = data["timestamp_device"]
-        waves.append(data["wave"])
-        timesteps = np.arange(len(data["wave"])) * data["dt"] + data["timestamp_host"] - t0
-        host_timestamps.append(data["timestamp_host"])
-        times.append(timesteps)
-    waves = np.concatenate(waves)
-    times = np.concatenate(times)
-    
-    np.savez(
-        run_dir / f"downsampled_{factor}.npz",
-        wave=waves.astype(np.float64),
-        times=times.astype(np.float64),
-        host_timestamps=np.array(host_timestamps, dtype=np.float64),
-        fs=data["fs"],
-        dt=data["dt"],
-        n_points=len(waves),
-        freq_res=data["freq_res"],
-        timestamp_device=td0,
+        records.append(open_acquisition_dataset(f))
+
+    host_timestamps = np.asarray(
+        [float(record.attrs["timestamp_host"]) for record in records],
+        dtype=np.float64,
+    )
+    t0 = float(host_timestamps[0])
+    wave_chunks = []
+    sample_record_indices = []
+    for record_index, record in enumerate(records):
+        wave = record["wave"]
+        dt = float(record.attrs["dt"])
+        times = (
+            np.arange(wave.sizes["sample"], dtype=np.float64) * dt
+            + float(record.attrs["timestamp_host"])
+            - t0
+        )
+        wave_chunks.append(wave.assign_coords(time=("sample", times)))
+        sample_record_indices.extend([record_index] * wave.sizes["sample"])
+
+    wave = xr.concat(wave_chunks, dim="sample").assign_coords(
+        sample=np.arange(sum(chunk.sizes["sample"] for chunk in wave_chunks)),
+        record_index=("sample", sample_record_indices),
+    )
+    metadata = dict(records[-1].attrs)
+    metadata.update(
+        n_points=int(wave.sizes["sample"]),
+        timestamp_device=int(records[0].attrs["timestamp_device"]),
         timestamp_host=t0,
     )
+    result = xr.Dataset(
+        {
+            "wave": wave,
+            "host_timestamps": ("record", host_timestamps),
+        },
+        coords={"record": np.arange(len(records))},
+        attrs=_netcdf_attributes(metadata),
+    )
+    result["time"].attrs["units"] = "s"
+    result["record_index"].attrs["long_name"] = "Acquisition record index"
+    result["host_timestamps"].attrs["units"] = "s"
+    result.to_netcdf(run_dir / f"downsampled_{factor}.nc")
 
 
 if __name__ == "__main__":
