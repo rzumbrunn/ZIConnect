@@ -248,6 +248,7 @@ def get_phase_trace(
     sampling_rate: float = 20000,
     no_samples: int = 10,
     plot: bool = True,
+    verbose: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Acquire a phase trace from a demodulator channel.
@@ -256,10 +257,11 @@ def get_phase_trace(
         host: LabOne server host.
         port: LabOne server port.
         serial: Device serial number.
-        channels: Demodulator channels to acquire data from. Defaults to [0].
+        channels: Demodulator channels to acquire data from. Note that the channels here are 0-indexed, as opposed to the web-ui. Defaults to [0]. 
         sampling_rate: Requested demodulator output rate in samples per second.
         no_samples: Number of phase samples to acquire.
         plot: Whether to plot the acquired phase trace. Defaults to True.
+        verbose: Whether to print verbose output. Defaults to False.
 
     Returns:
         A tuple of phase values in radians and their relative times in seconds.
@@ -314,6 +316,12 @@ def get_phase_trace(
 
     for sub in subscriptions:
         daq_module.subscribe(sub)
+
+    if verbose:
+        sys_start_time = time.time()
+        print(f"Acquiring {no_samples} at a rate of {actual_sampling_rate:.2f} samples/s : Estimated duration: {acquisition_duration:.2f} s")
+
+
     try:
         daq_module.execute()
         result = {}
@@ -329,9 +337,12 @@ def get_phase_trace(
         daq_module.finish()
         daq_module.unsubscribe("*")
 
+    if verbose:
+        print(f"Acquired {no_samples} samples from {serial} demodulator channels {channels}, took {time.time() - sys_start_time:.2f} s.")
 
     phases = []
     relative_times = []
+    start_times = []
     for sub in subscriptions:
         bursts = result.get(sub.lower(), [])
         if not bursts:
@@ -352,22 +363,32 @@ def get_phase_trace(
         relative_time -= relative_time[0]
         phases.append(phase)
         relative_times.append(relative_time)
+        start_times.append(relative_time[0])
 
     
-    
+
+    first_start_time = start_times[0] 
+    phases = np.array(phases)
+    phases = np.unwrap(phases, axis=1)
 
     if plot:
         fig, axs = plt.subplots(len(channels), 1, figsize=(10, 5 * len(channels)), sharex=True)
+
+        std_dev = np.max([np.std(phase) for phase in phases])
+        y_lims = [(np.mean(p) - 3 * std_dev, np.mean(p) + 3 * std_dev) for p in phases]
+        
         if len(channels) == 1:
             axs = [axs]
-        for ax, channel, phase, relative_time in zip(axs, channels, phases, relative_times):
-            ax.plot(relative_time, phase, marker='o', linestyle='-', markersize=3)
+        for ax, channel, phase, relative_time, start_time, y_lim in zip(axs, channels, phases, relative_times, start_times, y_lims):
+            ax.plot(relative_time + start_time - first_start_time, phase, marker='o', linestyle='-', markersize=3)
             ax.set_title(f"Phase Trace from {serial} Demodulator Channel {channel}")
             ax.set_xlabel("Time (s)")
+            ax.set_ylim(*y_lim)
             ax.set_ylabel("Phase (rad)")
             ax.grid()
 
         plt.tight_layout()
-        plt.show()
+        plt.show(block=False)
 
-    return phase, relative_time
+
+    return phases, relative_times, start_times
